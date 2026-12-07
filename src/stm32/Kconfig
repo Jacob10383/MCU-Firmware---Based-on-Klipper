@@ -576,6 +576,9 @@ choice
     config CARTOGRAPHER_G431_ENABLE
         bool "CARTOGRAPHER V4"
 endchoice
+config CARTOGRAPHER_TOUCH
+    bool
+    default y if CARTOGRAPHER_ENABLE || CARTOGRAPHER_G431_ENABLE
 config FOR_K1
     bool "Compiled for K1"
     default n

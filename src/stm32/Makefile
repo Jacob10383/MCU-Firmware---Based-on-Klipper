@@ -92,6 +92,7 @@ src-$(CONFIG_HAVE_GPIO_SDIO) += stm32/sdio.c
 src-$(CONFIG_IDM_ENABLE) += stm32/idm.c
 src-$(CONFIG_CARTOGRAPHER_ENABLE) += stm32/cartograpgher.c
 src-$(CONFIG_CARTOGRAPHER_G431_ENABLE) += stm32/cartograpgher_G431.c
+src-$(CONFIG_CARTOGRAPHER_TOUCH) += stm32/cartographer_touch.c
 
 # Binary output file rules
 target-y += $(OUT)klipper.bin
