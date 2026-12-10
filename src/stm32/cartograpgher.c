@@ -19,13 +19,15 @@
 // CLKIN = 48 MHz / 2 = 24.0 MHz, RCOUNT = 0x088C (2188) ->
 // t_conv = 35012 / 24.0 MHz = 1458.83 us = 70024 exact MCU clock ticks
 #define LDC_CONV_TICKS        70024u
-// Grid phase tolerance (3/32 * T = ~137 us): absorbs 100 us retry quantization
-// without misclassifying late reads up to ~0.90*T as dropped conversions.
-#define LDC_GRID_TOL_TICKS    ((LDC_CONV_TICKS * 3u) >> 5)
-#define LDC_GRID_SNAP_TICKS   (LDC_CONV_TICKS >> 2)
-#define LDC_GAP_THRESH_TICKS  ((LDC_CONV_TICKS * 7u) >> 2)
-#define LDC_STALL_WARM_TICKS  (LDC_CONV_TICKS * 4u)
-#define LDC_STALL_INIT_TICKS  (LDC_CONV_TICKS * 12u)
+// Grid phase tolerances: 1/8*T (~182 us) for edge-locked captures and 1/32*T
+// (~46 us) for non-edge-locked reads; snap window 1/4*T pulls the grid onto
+// earlier edge-locked captures.
+#define LDC_GRID_TOL_TICKS          (LDC_CONV_TICKS >> 3)
+#define LDC_GRID_UNLOCKED_TOL_TICKS (LDC_CONV_TICKS >> 5)
+#define LDC_GRID_SNAP_TICKS         (LDC_CONV_TICKS >> 2)
+#define LDC_GAP_THRESH_TICKS        ((LDC_CONV_TICKS * 7u) >> 2)
+#define LDC_STALL_WARM_TICKS        (LDC_CONV_TICKS * 4u)
+#define LDC_STALL_INIT_TICKS        (LDC_CONV_TICKS * 12u)
 #define LDC_CONV_POLL_US      1250
 #define LDC_RETRY_POLL_US     100
 #define LDC_MAX_FAST_RETRIES  20
@@ -277,6 +279,8 @@ check_touch_stall(uint32_t clock)
         reassert_touch_trigger();
         return;
     }
+    if (timer_is_before(clock, touch_grid_clock))
+        return;
     uint32_t dt = clock - touch_grid_clock;
     uint32_t stall_ticks = (touch_state.total_samples
                             >= CARTO_TOUCH_WARMUP_SAMPLES)
@@ -313,13 +317,17 @@ process_touch_sample(uint32_t clock, uint32_t data, uint8_t valid,
         if (edge_locked)
             touch_grid_state = 2u;
     } else {
-        uint32_t dt = clock - touch_grid_clock;
-        uint32_t adj = dt + LDC_GRID_TOL_TICKS;
         uint8_t slots = 0u;
-        uint32_t thresh = LDC_CONV_TICKS;
-        while (adj >= thresh && slots <= CARTO_TOUCH_MAX_BAD_STREAK + 1u) {
-            thresh += LDC_CONV_TICKS;
-            slots++;
+        if (!timer_is_before(clock, touch_grid_clock)) {
+            uint32_t dt = clock - touch_grid_clock;
+            uint32_t tol = edge_locked ? LDC_GRID_TOL_TICKS
+                                       : LDC_GRID_UNLOCKED_TOL_TICKS;
+            uint32_t adj = dt + tol;
+            uint32_t thresh = LDC_CONV_TICKS;
+            while (adj >= thresh && slots <= CARTO_TOUCH_MAX_BAD_STREAK + 1u) {
+                thresh += LDC_CONV_TICKS;
+                slots++;
+            }
         }
         if (slots == 0u) {
             touch_grid_clock = clock;
