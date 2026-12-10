@@ -19,7 +19,13 @@
 // CLKIN = 48 MHz / 2 = 24.0 MHz, RCOUNT = 0x088C (2188) ->
 // t_conv = 35012 / 24.0 MHz = 1458.83 us = 70024 exact MCU clock ticks
 #define LDC_CONV_TICKS        70024u
+// Grid phase tolerance (3/32 * T = ~137 us): absorbs 100 us retry quantization
+// without misclassifying late reads up to ~0.90*T as dropped conversions.
+#define LDC_GRID_TOL_TICKS    ((LDC_CONV_TICKS * 3u) >> 5)
+#define LDC_GRID_SNAP_TICKS   (LDC_CONV_TICKS >> 2)
 #define LDC_GAP_THRESH_TICKS  ((LDC_CONV_TICKS * 7u) >> 2)
+#define LDC_STALL_WARM_TICKS  (LDC_CONV_TICKS * 4u)
+#define LDC_STALL_INIT_TICKS  (LDC_CONV_TICKS * 12u)
 #define LDC_CONV_POLL_US      1250
 #define LDC_RETRY_POLL_US     100
 #define LDC_MAX_FAST_RETRIES  20
@@ -53,9 +59,11 @@ uint8_t trigger_method=0;
 uint32_t trigger_threshold=1000;
 static struct carto_touch touch_state;
 static uint32_t touch_fire_clock;
-static uint32_t touch_prev_clock;
-static uint8_t touch_has_prev;
+static uint32_t touch_grid_clock;
+// 0 = empty, 1 = unlocked, 2 = locked onto hardware conversion grid
+static uint8_t touch_grid_state;
 static uint32_t last_temp;
+static uint8_t have_temp;
 struct gpio_adc temp_in;
 struct gpio_out led;
 struct gpio_out power;
@@ -116,7 +124,9 @@ void cartographer_sleep(uint32_t delay)
 void configuration(void)
 {
     uint8_t addr[7]={0x1B,0x1E,0x10,0x14,0x08,0x19,0x1A};
-    uint16_t config[7]={0x020C,0xD000,0x0100,0x1001,0x088C,0x0001,0x1601};
+    // ERROR_CONFIG (0x19) = 0xE001: enable UR/OR/WD reporting to DATA/STATUS
+    // plus DRDY_2INT, without enabling non-fatal amplitude warnings.
+    uint16_t config[7]={0x020C,0xD000,0x0100,0x1001,0x088C,0xE001,0x1601};
     for(uint8_t i=0;i<7;i++)
     {
         writeRegister(addr[i],config[i]);
@@ -248,51 +258,87 @@ command_cartographer_set_threshold(uint32_t *args)
 DECL_COMMAND(command_cartographer_set_threshold,"cartographer_set_threshold trigger=%u untrigger=%u");
 
 static void
+reassert_touch_trigger(void)
+{
+    // Re-assert while homing so a fault/trigger that latched before host
+    // `trsync_start` armed TSF_CAN_TRIGGER still halts motion on the next tick.
+    if (!cartographer_ts)
+        return;
+    if (touch_state.fired)
+        trsync_do_trigger(cartographer_ts, cartographer_trigger_reason);
+    else if (touch_state.fault)
+        trsync_do_trigger(cartographer_ts, CARTO_TOUCH_FAULT_REASON);
+}
+
+static void
 check_touch_stall(uint32_t clock)
 {
-    if (touch_state.fired || touch_state.fault)
+    if (touch_state.fired || touch_state.fault) {
+        reassert_touch_trigger();
         return;
-    uint32_t dt = clock - touch_prev_clock;
-    uint32_t stall_ticks = (touch_has_prev
-                            && touch_state.total_samples
-                               >= CARTO_TOUCH_WARMUP_SAMPLES)
-                           ? (LDC_CONV_TICKS * 4u)
-                           : (LDC_CONV_TICKS * 12u);
+    }
+    uint32_t dt = clock - touch_grid_clock;
+    uint32_t stall_ticks = (touch_state.total_samples
+                            >= CARTO_TOUCH_WARMUP_SAMPLES)
+                           ? LDC_STALL_WARM_TICKS : LDC_STALL_INIT_TICKS;
     if (dt > stall_ticks) {
         carto_touch_tick(&touch_state, 0u, 0u,
                          CARTO_TOUCH_MAX_BAD_STREAK + 1u);
-        if (touch_state.fault && cartographer_ts)
-            trsync_do_trigger(cartographer_ts, CARTO_TOUCH_FAULT_REASON);
+        reassert_touch_trigger();
     }
 }
 
 static void
-process_touch_sample(uint32_t clock, uint32_t data, uint8_t valid)
+process_touch_sample(uint32_t clock, uint32_t data, uint8_t valid,
+                     uint8_t edge_locked)
 {
-    if (touch_state.fired || touch_state.fault)
+    if (touch_state.fired || touch_state.fault) {
+        reassert_touch_trigger();
         return;
-    uint8_t missed = 0;
-    if (touch_has_prev) {
-        uint32_t dt = clock - touch_prev_clock;
-        if (dt > LDC_GAP_THRESH_TICKS) {
-            missed = 1u;
-            uint32_t thresh = (LDC_CONV_TICKS * 5u) >> 1;
-            while (dt > thresh && missed <= CARTO_TOUCH_MAX_BAD_STREAK) {
-                thresh += LDC_CONV_TICKS;
-                missed++;
+    }
+    uint8_t missed = 0u;
+    if (touch_grid_state == 0u) {
+        touch_grid_clock = clock;
+        touch_grid_state = edge_locked ? 2u : 1u;
+    } else if (touch_grid_state == 1u) {
+        // First sample may be stale up to 1.0*T; lock onto the drift-free
+        // hardware conversion grid on the first 100 us retry-edge capture.
+        uint32_t dt = clock - touch_grid_clock;
+        uint32_t thresh = LDC_GAP_THRESH_TICKS;
+        while (dt > thresh && missed <= CARTO_TOUCH_MAX_BAD_STREAK) {
+            thresh += LDC_CONV_TICKS;
+            missed++;
+        }
+        touch_grid_clock = clock;
+        if (edge_locked)
+            touch_grid_state = 2u;
+    } else {
+        uint32_t dt = clock - touch_grid_clock;
+        uint32_t adj = dt + LDC_GRID_TOL_TICKS;
+        uint8_t slots = 0u;
+        uint32_t thresh = LDC_CONV_TICKS;
+        while (adj >= thresh && slots <= CARTO_TOUCH_MAX_BAD_STREAK + 1u) {
+            thresh += LDC_CONV_TICKS;
+            slots++;
+        }
+        if (slots == 0u) {
+            touch_grid_clock = clock;
+        } else {
+            if (slots > 1u)
+                missed = slots - 1u;
+            uint32_t next_grid = touch_grid_clock
+                                 + (uint32_t)slots * LDC_CONV_TICKS;
+            if (edge_locked && timer_is_before(clock, next_grid)
+                && (next_grid - clock) < LDC_GRID_SNAP_TICKS) {
+                touch_grid_clock = clock;
+            } else {
+                touch_grid_clock = next_grid;
             }
         }
     }
-    touch_prev_clock = clock;
-    touch_has_prev = 1;
-    if (carto_touch_tick(&touch_state, data, valid, missed)) {
-        touch_fire_clock = clock;
-        if (cartographer_ts)
-            trsync_do_trigger(cartographer_ts, cartographer_trigger_reason);
-    } else if (touch_state.fault) {
-        if (cartographer_ts)
-            trsync_do_trigger(cartographer_ts, CARTO_TOUCH_FAULT_REASON);
-    }
+    if (carto_touch_tick(&touch_state, data, valid, missed))
+        touch_fire_clock = (touch_grid_state == 2u) ? touch_grid_clock : clock;
+    reassert_touch_trigger();
 }
 
 static void
@@ -317,12 +363,10 @@ command_cartographer_home(uint32_t *args)
     cartographer_trigger_invert = args[2];
     trigger_threshold = args[3];
     trigger_method = args[4];
-    if (trigger_method) {
-        carto_touch_init(&touch_state, trigger_threshold);
-        touch_fire_clock = 0;
-        touch_prev_clock = timer_read_time();
-        touch_has_prev = 0;
-    }
+    carto_touch_init(&touch_state, trigger_threshold);
+    touch_fire_clock = 0u;
+    touch_grid_clock = timer_read_time();
+    touch_grid_state = 0u;
     cartographer_home_flag = 1;
     wake_poll_now();
 }
@@ -399,16 +443,18 @@ cartographer_poll_task(void)
         return;
     }
 
+    uint8_t edge_locked = (miss_count > 0 && miss_count < LDC_MAX_FAST_RETRIES);
     miss_count = 0;
 
     uint8_t data_err = 0;
     uint32_t data = read_channel_raw(&data_err);
     uint8_t valid = !(status & LDC_STATUS_ERR_MASK) && !data_err;
     if (cartographer_home_flag && trigger_method)
-        process_touch_sample(clock, data, valid);
+        process_touch_sample(clock, data, valid, edge_locked);
 
     if (data != 0) {
-        if (cartographer_home_flag && !trigger_method && valid)
+        if (cartographer_home_flag && !trigger_method && valid
+            && data < CARTO_TOUCH_MAX_RAW)
             process_scan_home_sample(data);
 
         uint8_t should_report = 0;
@@ -448,9 +494,14 @@ cartographer_poll_task(void)
                     break;
                 }
             }
-            if (j == 16)
+            if (j == 16) {
                 last_temp = temp;
-            sendf("cartographer_data clock=%u data=%u temp=%u", clock, data, temp);
+                have_temp = 1;
+            }
+            if (have_temp) {
+                sendf("cartographer_data clock=%u data=%u temp=%u",
+                      clock, data, temp);
+            }
             if (data > trigger_freq)
                 gpio_out_write(led, 1);
             else if (data < untrigger_freq)
