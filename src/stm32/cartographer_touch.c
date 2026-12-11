@@ -27,14 +27,14 @@
 #define CARTO_TOUCH_STARTUP_SAMPLES     60u   // Stricter gating for ~90-100 ms
 
 // Arming, deficit, and confirmation tuning (dimensionless ratios vs noise)
-#define CARTO_TOUCH_ARM_GATE_STEADY     2     // Steady SNR: slope > 2*(noise>>3)
+#define CARTO_TOUCH_ARM_GATE_STEADY     2     // Steady SNR: slope > (2*noise)>>3
 #define CARTO_TOUCH_ARM_GATE_STARTUP    5     // Stricter gate during startup
 #define CARTO_TOUCH_DEFICIT_SCALE       26    // Base deficit scale
 #define CARTO_TOUCH_STARTUP_EXTRA_SCALE 24    // Extra startup scale (26+24=50)
 #define CARTO_TOUCH_SLOPE_MARGIN_DIV    32    // Drift margin: noise/32
 #define CARTO_TOUCH_STARTUP_MARGIN_DIV  6     // Larger startup drift margin
-#define CARTO_TOUCH_CONFIRM_HIGH_SNR    1u    // Confirm ticks if slope>=4*noise
-#define CARTO_TOUCH_CONFIRM_LOW_SNR     2u    // Confirm ticks if slope<4*noise
+#define CARTO_TOUCH_CONFIRM_HIGH_MASK   0x01u // High SNR: current tick (t)
+#define CARTO_TOUCH_CONFIRM_LOW_MASK    0x0Cu // Low SNR: t AND (t-2 or t-3)
 #define CARTO_TOUCH_CANCEL_NOISE_MULT   1     // Cancel if deficit < -1*noise
 #define CARTO_TOUCH_CAND_MAX_AGE        112u  // Max candidate age (~163-185 ms)
 #define CARTO_TOUCH_MAX_INTERP_GAP      2u    // Bridge 1-2 lost/bad conversions
@@ -82,7 +82,8 @@ carto_touch_cancel(struct carto_touch *d)
 {
     d->cand_age = 0;
     d->cand_slope = 0;
-    d->confirm_count = 0;
+    d->cand_holdoff = 0;
+    d->confirm_mask = 0;
 }
 
 static void
@@ -118,11 +119,11 @@ carto_touch_init(struct carto_touch *d, uint32_t threshold)
 // Process one contiguous sample (either real or linearly interpolated across a
 // 1-2 sample loss). Uses GCC arithmetic right shift for all power-of-two
 // divisions on signed int32_t; `/` is reserved for non-power-of-two divisors.
-// `allow_confirm` is 0 for interpolated points (and for the recovery sample if
-// an interpolated point opened the candidate), preventing a single noisy
-// recovery reading from both arming and confirming contact.
+// `is_real` is 0 for interpolated points; `cand_holdoff` counts down only on
+// subsequent real conversions (2 after a real open, 3 after an interpolated
+// open) so confirmation never overlaps with the sample(s) that opened it.
 static int
-carto_touch_step(struct carto_touch *d, int32_t x, int allow_confirm)
+carto_touch_step(struct carto_touch *d, int32_t x, int is_real)
 {
     unsigned i = (d->ring_idx + 1u) & CARTO_TOUCH_AVG_RING_MASK;
     d->ring_idx = (uint8_t)i;
@@ -183,12 +184,12 @@ carto_touch_step(struct carto_touch *d, int32_t x, int allow_confirm)
     int32_t raw_slope = (m_recent - m_old) >> CARTO_TOUCH_SLOPE_SPAN_SHIFT;
 
     if (d->seq_samples == CARTO_TOUCH_WARMUP_SAMPLES) {
-        d->slope_ema = raw_slope;
+        d->slope_ema_q3 = raw_slope * 8;
         d->pred_bias_ema = 0;
     } else {
-        d->slope_ema += (raw_slope - d->slope_ema) >> 3;
+        d->slope_ema_q3 += raw_slope - (d->slope_ema_q3 >> 3);
     }
-    int32_t slope = d->slope_ema;
+    int32_t slope = d->slope_ema_q3 >> 3;
 
     // `center` is at k - 0.5 and `m_recent` is at k - SLOPE_LAG - 1.5, so the
     // forward span is SLOPE_LAG + 1.
@@ -213,16 +214,16 @@ carto_touch_step(struct carto_touch *d, int32_t x, int allow_confirm)
         && (m_mid - m_q3) > slope && (m_q3 - m_old) > slope;
     int32_t noise = (clear_startup || (!startup && (slope >> 3) > noise_delayed))
                     ? noise_delayed : noise_now;
-    d->last_noise = noise;
-
     // Bound slope and noise so all downstream 32-bit products stay < 2^31.
     slope = carto_clamp(slope, -1048576, 1048576);
+    noise = carto_clamp(noise, 4, 8388607);
+    d->last_noise = noise;
     if (!d->cand_age) {
         int32_t arm_gate = startup ? CARTO_TOUCH_ARM_GATE_STARTUP
                                    : CARTO_TOUCH_ARM_GATE_STEADY;
         int32_t fast_drop_limit = startup ? (slope / 3)
                                           : (slope - (slope >> 2));
-        if (slope > arm_gate * (noise >> 3)
+        if (slope > ((arm_gate * noise) >> 3)
             && m_recent > m_mid && m_mid > m_old
             && fast_slope < fast_drop_limit) {
             int32_t margin_div = (startup && !clear_startup)
@@ -235,42 +236,47 @@ carto_touch_step(struct carto_touch *d, int32_t x, int allow_confirm)
             int32_t scale = startup
                 ? (CARTO_TOUCH_DEFICIT_SCALE + CARTO_TOUCH_STARTUP_EXTRA_SCALE)
                 : CARTO_TOUCH_DEFICIT_SCALE;
-            // Exact 32-bit split for ((int64_t)v * scale * thresh_scale) >> 10.
-            // v <= 8,388,607 -> (v >> 10) <= 8191, k <= 50 * 849 = 42,450 ->
-            // product <= 3.48e8.
-            int32_t v = carto_clamp(noise, 4, 8388607);
+            // Exact 32-bit split for ((int64_t)noise * scale * thresh_scale) >> 10.
+            // noise <= 8,388,607 -> (noise >> 10) <= 8191,
+            // k <= 50 * 849 = 42,450 -> product <= 3.48e8.
             int32_t k = scale * (int32_t)d->thresh_scale;
-            d->cand_deficit_need = (v >> 10) * k + (((v & 1023) * k) >> 10);
-            d->confirm_needed = d->cand_slope < 4 * noise
-                                ? CARTO_TOUCH_CONFIRM_LOW_SNR
-                                : CARTO_TOUCH_CONFIRM_HIGH_SNR;
+            d->cand_deficit_need = (noise >> 10) * k
+                                   + (((noise & 1023) * k) >> 10);
+            d->confirm_req_mask = d->cand_slope < 4 * noise
+                                  ? CARTO_TOUCH_CONFIRM_LOW_MASK
+                                  : CARTO_TOUCH_CONFIRM_HIGH_MASK;
+            d->cand_holdoff = is_real ? 2u : 3u;
             d->cand_age = 1;
         }
     }
 
     if (d->cand_age) {
         int32_t deficit = d->cand_pred_anchor - center;
-        // Require cand_age >= 2 AND an independent real conversion so neither
-        // a single outlier nor a single post-gap recovery reading can both arm
-        // and confirm contact.
-        if (allow_confirm && d->cand_age >= 2u && deficit > d->cand_deficit_need
-            && fast_slope < d->cand_slope - (d->cand_slope >> 2)) {
-            if (++d->confirm_count >= d->confirm_needed) {
-                d->fired = 1;
-                // Stiff-bed onset offset (deficit / cand_slope) in 1/16
-                // samples before `center` (k - 0.5). Here deficit > 24 and
-                // cap <= (112 + 2) * 16 = 1824.
-                int32_t denom = d->cand_slope > 1 ? d->cand_slope : 1;
-                int32_t cap = ((int32_t)d->cand_age + 2) << 4;
-                int32_t k16 = deficit > (0x7fffffff >> 4)
-                              ? cap : (deficit << 4) / denom;
-                if (k16 > cap)
-                    k16 = cap;
-                d->onset_ofs16 = (uint16_t)k16;
-                return 1;
+        // Count down holdoff only on subsequent real conversions so the first
+        // confirming `center` is disjoint from the sample(s) that opened it.
+        if (d->cand_age >= 2u && is_real && d->cand_holdoff > 0u)
+            d->cand_holdoff--;
+        if (is_real && d->cand_holdoff == 0u) {
+            if (deficit <= d->cand_deficit_need) {
+                d->confirm_mask = 0;
+            } else {
+                int fast_ok = fast_slope < d->cand_slope - (d->cand_slope >> 2);
+                d->confirm_mask = (uint8_t)((d->confirm_mask << 1) | fast_ok);
+                if (fast_ok && (d->confirm_mask & d->confirm_req_mask)) {
+                    d->fired = 1;
+                    // Stiff-bed onset offset (deficit / cand_slope) in 1/16
+                    // samples before `center` (k - 0.5). Here deficit > 24 and
+                    // cap <= (112 + 2) * 16 = 1824.
+                    int32_t denom = d->cand_slope > 1 ? d->cand_slope : 1;
+                    int32_t cap = ((int32_t)d->cand_age + 2) << 4;
+                    int32_t k16 = deficit > (0x7fffffff >> 4)
+                                  ? cap : (deficit << 4) / denom;
+                    if (k16 > cap)
+                        k16 = cap;
+                    d->onset_ofs16 = (uint16_t)k16;
+                    return 1;
+                }
             }
-        } else if (allow_confirm) {
-            d->confirm_count = 0;
         }
 
         if (deficit < -(noise * CARTO_TOUCH_CANCEL_NOISE_MULT)
@@ -345,19 +351,11 @@ carto_touch_tick(struct carto_touch *d, uint32_t raw, uint8_t valid,
         }
     }
 
-    // Interpolated points never confirm; if an interpolated point opens a new
-    // candidate (including after cancelling an earlier one), require a
-    // subsequent independent real sample to confirm.
-    int armed_on_interp = 0;
     for (uint32_t k = 1u; k <= n_steps; k++) {
         int is_real = (k == n_steps);
-        int prev_cand = d->cand_age != 0u;
         int32_t sample = is_real ? x : (prev + (int32_t)k * step);
-        int allow_confirm = is_real && !armed_on_interp;
-        if (carto_touch_step(d, sample, allow_confirm))
+        if (carto_touch_step(d, sample, is_real))
             return 1;
-        if (!is_real && !prev_cand && d->cand_age != 0u)
-            armed_on_interp = 1;
     }
     return 0;
 }

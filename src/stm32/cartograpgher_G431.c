@@ -18,11 +18,9 @@
 // t_conv = 35012 / 21.25 MHz = 1647.62 us = 280096 exact MCU clock ticks
 #define LDC_CONV_TICKS        280096u
 // Grid phase tolerances: 1/8*T (~206 us) for edge-locked captures and 1/32*T
-// (~52 us) for non-edge-locked reads; snap window 1/4*T pulls the grid onto
-// earlier edge-locked captures.
+// (~52 us) for non-edge-locked reads.
 #define LDC_GRID_TOL_TICKS          (LDC_CONV_TICKS >> 3)
 #define LDC_GRID_UNLOCKED_TOL_TICKS (LDC_CONV_TICKS >> 5)
-#define LDC_GRID_SNAP_TICKS         (LDC_CONV_TICKS >> 2)
 #define LDC_GAP_THRESH_TICKS        ((LDC_CONV_TICKS * 7u) >> 2)
 #define LDC_STALL_WARM_TICKS        (LDC_CONV_TICKS * 4u)
 #define LDC_STALL_INIT_TICKS        (LDC_CONV_TICKS * 12u)
@@ -329,12 +327,10 @@ process_touch_sample(uint32_t clock, uint32_t data, uint8_t valid,
                 missed = slots - 1u;
             uint32_t next_grid = touch_grid_clock
                                  + (uint32_t)slots * LDC_CONV_TICKS;
-            if (edge_locked && timer_is_before(clock, next_grid)
-                && (next_grid - clock) < LDC_GRID_SNAP_TICKS) {
+            if (edge_locked && timer_is_before(clock, next_grid))
                 touch_grid_clock = clock;
-            } else {
+            else
                 touch_grid_clock = next_grid;
-            }
         }
     }
     if (carto_touch_tick(&touch_state, data, valid, missed))
@@ -363,7 +359,7 @@ command_idm_home(uint32_t *args)
     idm_trigger_reason = args[1];
     idm_trigger_invert = args[2];
     trigger_threshold = args[3];
-    trigger_method = args[4];
+    trigger_method = args[4] != 0u;
     carto_touch_init(&touch_state, trigger_threshold);
     touch_fire_clock = 0u;
     touch_grid_clock = timer_read_time();
@@ -386,7 +382,7 @@ command_cartographer_query_touch_result(uint32_t *args)
 {
     uint32_t noise = (uint32_t)touch_state.last_noise;
     int32_t slope = touch_state.cand_slope ? touch_state.cand_slope
-                                           : touch_state.slope_ema;
+                                           : (touch_state.slope_ema_q3 >> 3);
     sendf("cartographer_touch_result triggered=%c fault=%c"
           " fire_clock=%u onset_ofs16=%hu noise=%u slope=%i",
           touch_state.fired, touch_state.fault, touch_fire_clock,

@@ -34,7 +34,7 @@ struct carto_touch {
     int32_t noise_err_ema;      // EMA of prediction residual |pred - center|
     int32_t accel_ema;          // EMA of 2nd diff |x[0] - 2*x[1] + x[2]|
     int32_t ripple_env;         // Decaying envelope of 8/16-sample chord ripple
-    int32_t slope_ema;          // EMA of lagged 16-sample approach slope
+    int32_t slope_ema_q3;       // Q3 EMA of lagged 16-sample approach slope
     int32_t pred_bias_ema;      // EMA of signed pred bias (df/dz curvature)
     int32_t cand_slope;         // Frozen slope (with margin) at candidate open
     int32_t cand_deficit_need;  // Noise-scaled deficit required to confirm
@@ -46,11 +46,12 @@ struct carto_touch {
     uint8_t seq_samples;        // Contiguous samples since start/startup reset
     uint8_t total_samples;      // Total processed samples in this touch move
     uint8_t cand_age;           // Samples since candidate opened (0 = inactive)
+    uint8_t cand_holdoff;       // Real ticks remaining before confirm allowed
     uint8_t bad_streak;         // Consecutive bad/missed reads (>10 fault)
     uint8_t startup_resets;     // Pre-warmup gap/bad-start resets (>=3 fault)
     uint8_t pending_bad;        // 1-2 bad reads awaiting linear interpolation
-    uint8_t confirm_count;      // Consecutive real confirm ticks (cand_age>=2)
-    uint8_t confirm_needed;     // Required confirm_count (1 high SNR, 2 low)
+    uint8_t confirm_mask;       // Post-holdoff fast-slope pass history (bit0=t)
+    uint8_t confirm_req_mask;   // Required mask bits (0x01 high SNR, 0x0C low)
     uint8_t fired;              // Latched 1 once contact is confirmed
     uint8_t fault;              // Latched 1 on unrecoverable sensor loss
 };
